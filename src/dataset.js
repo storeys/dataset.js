@@ -34,6 +34,10 @@ export class Dataset {
     return row ? clone(row) : null;
   }
 
+  cached() {
+    return [...this._records.values()].map(clone);
+  }
+
   async create(data) {
     const row = await this.client._create(this, data);
     this._applyAdded(row, { batch: null });

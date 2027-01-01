@@ -5,6 +5,7 @@ The 2015 callback build is still `src/js/cacheca.js`. It needs jQuery. New calle
 ## What changed for a caller
 
 - Native ES modules and promises. No jQuery on this path.
+- Public modules: `src/index.js`, `src/client.js`, `src/dataset.js`, `src/memory.js`, `src/rest.js`.
 - `MemoryClient` and `RESTfulClient` both expose `create_dataset(resource)`.
 - Callers that share a client and a resource share one confirmed cache and one event stream. A second client is a separate identity.
 - `browse`, `read`, `create`, `update`, and `remove` are the ordinary operations on both clients.
