@@ -31,6 +31,7 @@ export class Dataset {
         meta: null,
       });
     }
+    noteConfirm(this.client);
     return list;
   }
 
@@ -44,6 +45,7 @@ export class Dataset {
     if (this._records.has(key)) return clone(this._records.get(key));
     const row = await this.client._read(this, pk);
     this._records.set(key, clone(row));
+    noteConfirm(this.client);
     return clone(row);
   }
 
@@ -104,11 +106,13 @@ export class Dataset {
   _applyAdded(row, event) {
     const pk = this._pkOf(row);
     this._records.set(String(pk), clone(row));
+    noteConfirm(this.client);
     this._emit('added', pk, clone(row), { ...event, type: 'added', previous: null });
   }
 
   _applyUpdated(pk, row, previous, event) {
     this._records.set(String(pk), clone(row));
+    noteConfirm(this.client);
     this._emit('updated', pk, clone(row), {
       ...event,
       type: 'updated',
@@ -118,6 +122,7 @@ export class Dataset {
 
   _applyRemoved(pk, previous, event) {
     this._records.delete(String(pk));
+    noteConfirm(this.client);
     this._emit('removed', pk, previous ? clone(previous) : null, {
       ...event,
       type: 'removed',
@@ -155,4 +160,9 @@ function omitScope(filters) {
   const query = { ...filters };
   delete query.scope;
   return query;
+}
+
+export function noteConfirm(client) {
+  if (!client) return;
+  client._confirmSeq = (client._confirmSeq || 0) + 1;
 }

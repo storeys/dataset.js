@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { RefreshError, RESTfulClient } from '../src/index.js';
+import { MemoryClient, RefreshError, RESTfulClient } from '../src/index.js';
 
 test('a batch refresh publishes version 9, the final split, and both lists together', async () => {
   const host = versionedHost();
@@ -157,6 +157,242 @@ test('refresh replaces one list scope and leaves the other scope intact', async 
   assert.equal(host.listReads, 1);
 });
 
+test('a canonical detail URL with a query is a record, not a list', async () => {
+  for (const kind of ['rest', 'memory']) {
+    const client = queryClient(kind);
+    const txns = client.create_dataset('txns/');
+    await txns.browse();
+    const detail = `${txns.urlFor(1)}register-detail/?company=2`;
+    const result = await client.batch([
+      { method: 'PATCH', url: txns.urlFor(1), data: { version: 9, lines: [] } },
+    ], {
+      refresh: [{ dataset: txns, url: detail }],
+    });
+    assert.equal(result.refresh.length, 0);
+    assert.equal(txns.peek(1).version, 9);
+    assert.deepEqual(txns.peek(1).lines, []);
+    assert.equal(client.seenDetail, detail);
+  }
+});
+
+test('a failed detail refresh with a query retries as a record and keeps the query', async () => {
+  const client = queryClient('rest', { failFirstDetail: true });
+  const txns = client.create_dataset('txns/');
+  await txns.browse();
+  const detail = `${txns.urlFor(1)}register-detail/?company=2`;
+  let failure = null;
+  try {
+    await client.batch([
+      { method: 'PATCH', url: txns.urlFor(1), data: { version: 9, lines: [] } },
+    ], { refresh: [{ dataset: txns, url: detail }] });
+  } catch (err) {
+    failure = err;
+  }
+  assert.equal(failure instanceof RefreshError, true);
+  assert.equal(failure.saved, true);
+  assert.equal(txns.peek(1).version, 7);
+  const retried = await failure.retry();
+  assert.equal(retried.stale, undefined);
+  assert.equal(txns.peek(1).version, 9);
+  assert.deepEqual(txns.peek(1).lines, []);
+  assert.deepEqual(client.detailGets, [detail, detail]);
+});
+
+test('query parameters do not decide list versus detail identity', async () => {
+  const cases = [
+    { url: (txns) => `${txns.urlFor(1)}?company=2`, list: false },
+    { url: (txns) => `${txns.urlFor(1)}?company=2&month=2026-11`, list: false },
+    { url: (txns) => `${txns.urlFor(1)}register-detail/?status=open`, list: false },
+    { url: (txns) => `${txns.urlFor()}?company=2`, list: true },
+    { url: (txns) => `${txns.urlFor()}?status=open&company=2`, list: true },
+    { url: (txns) => `${txns.urlFor()}?company=2`, list: true, scope: 'forced-list' },
+  ];
+  for (const kind of ['rest', 'memory']) {
+    for (const item of cases) {
+      const client = queryClient(kind);
+      const txns = client.create_dataset('txns/');
+      await txns.browse();
+      const url = item.url(txns);
+      const refresh = item.scope
+        ? [{ dataset: txns, url, scope: item.scope }]
+        : [{ dataset: txns, url }];
+      await client.batch([
+        { method: 'PATCH', url: txns.urlFor(1), data: { version: 9, lines: [] } },
+      ], { refresh });
+      assert.equal(client.seenDetail, url);
+      if (item.list) {
+        const scope = item.scope || url;
+        assert.equal(txns.snapshot(scope).url, url);
+        assert.deepEqual(txns.snapshot(scope).rows.map((row) => row.id), [1, 2]);
+      } else {
+        assert.equal(txns.peek(1).version, 9);
+        assert.deepEqual(txns.peek(1).lines, []);
+      }
+    }
+  }
+});
+
+test('canonical detail query and scoped heterogeneous lists publish with envelope metadata', async () => {
+  for (const kind of ['rest', 'memory']) {
+    const client = queryClient(kind);
+    const txns = client.create_dataset('txns/');
+    await txns.browse();
+    await txns.read(2);
+    const detail = `${txns.urlFor(1)}register-detail/?company=2`;
+    let first = null;
+    txns.bind('updated', () => {
+      first = {
+        detail: txns.peek(1),
+        other: txns.peek(2),
+        company: txns.snapshot('company-2'),
+        open: txns.snapshot('open'),
+      };
+    });
+    await client.batch([
+      { method: 'PATCH', url: txns.urlFor(1), data: { version: 9, lines: [] } },
+    ], {
+      refresh: [
+        { dataset: txns, url: detail },
+        { dataset: txns, url: `${txns.urlFor()}?company=2`, scope: 'company-2' },
+        { dataset: txns, url: `${txns.urlFor()}?status=open`, scope: 'open' },
+      ],
+    });
+    assert.equal(client.seenDetail, `${txns.urlFor()}?status=open`);
+    assert.equal(first.detail.version, 9);
+    assert.deepEqual(first.detail.lines, []);
+    assert.deepEqual(first.other.lines, [45, 67]);
+    assert.equal(first.other.version, 3);
+    assert.equal(first.company.meta.count, 2);
+    assert.equal(first.open.meta.count, 2);
+    if (kind === 'rest') {
+      assert.deepEqual(first.company.meta, { count: 2, ordering: 'id', company: '2' });
+      assert.deepEqual(first.company.rows, [
+        { id: 1, title: 'txn', company: 2, status: 'open' },
+        { id: 2, title: 'other', company: 2, status: 'open', kind: 'note' },
+      ]);
+      assert.equal(first.open.meta.status, 'open');
+      assert.equal(first.open.rows[1].kind, 'note');
+      assert.equal(first.company.rows[0].version, undefined);
+    } else {
+      assert.equal(first.company.rows[1].kind, 'note');
+      assert.deepEqual(first.company.rows[1].lines, [45, 67]);
+    }
+    assert.deepEqual(txns.peek(2).lines, [45, 67]);
+    assert.equal(txns.peek(2).version, 3);
+  }
+});
+
+test('a delayed refresh GET cannot publish an older version after a newer save', async () => {
+  for (const kind of ['rest', 'memory']) {
+    for (const newer of ['batch', 'update']) {
+      const host = racingHost(kind);
+      const client = host.client;
+      const receipts = client.create_dataset('receipts/');
+      await receipts.browse();
+      const events = [];
+      receipts.bind('updated', (pk, row) => events.push(row.version));
+
+      const first = client.batch([
+        { method: 'PATCH', url: receipts.urlFor(1), data: { memo: 'first' } },
+      ], { refresh: [{ dataset: receipts, url: receipts.urlFor(1) }] });
+      await host.waitForHeldGet();
+      if (newer === 'batch') {
+        await client.batch([
+          { method: 'PATCH', url: receipts.urlFor(1), data: { memo: 'second' } },
+        ], { refresh: [{ dataset: receipts, url: receipts.urlFor(1) }] });
+      } else {
+        await receipts.update(1, { memo: 'second' });
+      }
+      assert.equal(receipts.peek(1).version, 9);
+      host.releaseGet();
+      await assert.rejects(() => first, (err) => err instanceof RefreshError && err.saved === true);
+      assert.equal(receipts.peek(1).version, 9);
+      assert.equal(receipts.peek(1).memo, 'second');
+      assert.deepEqual(events, [9]);
+      assert.equal(host.posts, newer === 'batch' ? 2 : 1);
+    }
+  }
+});
+
+test('a delayed retry GET cannot publish an older version after update or the next edit', async () => {
+  for (const kind of ['rest', 'memory']) {
+    for (const newer of ['update', 'batch']) {
+      const host = racingHost(kind, { failFirstGet: true });
+      const client = host.client;
+      const receipts = client.create_dataset('receipts/');
+      await receipts.browse();
+      const events = [];
+      receipts.bind('updated', (pk, row) => events.push(row.version));
+
+      let failure = null;
+      try {
+        await client.batch([
+          { method: 'PATCH', url: receipts.urlFor(1), data: { memo: 'first' } },
+        ], { refresh: [{ dataset: receipts, url: receipts.urlFor(1) }] });
+      } catch (err) {
+        failure = err;
+      }
+      assert.equal(failure instanceof RefreshError, true);
+      host.holdGets = true;
+      const retrying = failure.retry();
+      await host.waitForHeldGet();
+      if (newer === 'update') await receipts.update(1, { memo: 'second' });
+      else {
+        await client.batch([
+          { method: 'PATCH', url: receipts.urlFor(1), data: { memo: 'second' } },
+        ]);
+      }
+      const published = receipts.peek(1).version;
+      host.releaseGet();
+      const retried = await retrying;
+      assert.equal(retried.stale, true);
+      assert.equal(receipts.peek(1).version, published);
+      assert.equal(receipts.peek(1).memo, 'second');
+      assert.equal(events.includes(8), false);
+      assert.equal(host.posts, newer === 'update' ? 1 : 2);
+    }
+  }
+});
+
+test('scoped list rows stay in the snapshot and do not replace canonical detail', async () => {
+  const host = projectionHost();
+  const client = new RESTfulClient({ baseURL: '/api/', fetchImpl: host.fetchImpl });
+  const receipts = client.create_dataset('receipts/');
+  await receipts.browse();
+  const detail = await receipts.read(2);
+  assert.deepEqual(detail, { id: 2, version: 3, lines: [45, 67], title: 'other' });
+
+  let observed = null;
+  receipts.bind('updated', () => {
+    observed = {
+      edited: receipts.peek(1),
+      other: receipts.peek(2),
+      partial: receipts.snapshot('partial').rows,
+      full: receipts.snapshot('full').rows,
+    };
+  });
+
+  await client.batch([
+    { method: 'PATCH', url: receipts.urlFor(1), data: { title: 'edited' } },
+  ], {
+    refresh: [
+      { dataset: receipts, url: receipts.urlFor(1) },
+      { dataset: receipts, url: `${receipts.urlFor()}?view=partial`, scope: 'partial' },
+      { dataset: receipts, url: `${receipts.urlFor()}?view=full`, scope: 'full' },
+    ],
+  });
+
+  assert.deepEqual(observed.other, { id: 2, version: 3, lines: [45, 67], title: 'other' });
+  assert.deepEqual(receipts.peek(2), { id: 2, version: 3, lines: [45, 67], title: 'other' });
+  assert.deepEqual(observed.partial, [{ id: 1, title: 'edited' }, { id: 2, title: 'other' }]);
+  const fullOther = observed.full.find((row) => row.id === 2);
+  assert.equal(fullOther.version, 3);
+  assert.deepEqual(fullOther.lines, [45, 67]);
+  assert.equal(observed.edited.title, 'edited');
+  assert.equal(receipts.snapshot('partial').rows[0].version, undefined);
+  assert.deepEqual(receipts.snapshot('partial').meta, { view: 'partial' });
+});
+
 function observe(receipts, lines) {
   return {
     version: receipts.peek(1).version,
@@ -275,4 +511,195 @@ function json(status, body) {
     status,
     headers: { 'content-type': 'application/json' },
   });
+}
+
+function queryClient(kind, { failFirstDetail = false } = {}) {
+  const rows = new Map([
+    ['1', { id: 1, version: 7, lines: [45], title: 'txn', company: 2, status: 'open' }],
+    ['2', { id: 2, version: 3, lines: [45, 67], title: 'other', company: 2, status: 'open', kind: 'note' }],
+  ]);
+  const client = kind === 'memory'
+    ? new MemoryClient({ seed: { 'txns/': [...rows.values()] } })
+    : new RESTfulClient({
+      baseURL: '/api/',
+      fetchImpl: async (url, init = {}) => {
+        const method = String(init.method || 'GET').toUpperCase();
+        const parsed = new URL(String(url), 'http://dataset.test');
+        const path = parsed.pathname;
+        if (method === 'POST' && path.endsWith('/batch/')) {
+          const op = JSON.parse(init.body)[0];
+          const current = rows.get('1');
+          rows.set('1', { ...current, ...op.data, id: 1 });
+          return json(200, { results: [{ index: 0, method: op.method, url: op.url, status: 200, data: { ...rows.get('1'), version: 8, lines: [45] } }] });
+        }
+        if (method === 'GET') {
+          client.seenDetail = String(url);
+          if (path.includes('/txns/1')) client.detailGets.push(String(url));
+          if (failFirstDetail && client.detailGets.length === 1 && path.includes('/register-detail/')) {
+            return json(500, { form: ['detail failed'] });
+          }
+          if (path.includes('/register-detail/') || /\/txns\/\d+\/$/.test(path)) {
+            const pk = path.includes('/register-detail/') ? '1' : path.split('/').filter(Boolean).pop();
+            return json(200, rows.get(String(pk)));
+          }
+          if (![...parsed.searchParams.keys()].length) {
+            return json(200, [...rows.values()]);
+          }
+          const list = [...rows.values()].filter((row) => {
+            for (const [key, value] of parsed.searchParams.entries()) {
+              if (String(row[key]) !== value) return false;
+            }
+            return true;
+          }).map((row) => ({ id: row.id, title: row.title, company: row.company, status: row.status, ...(row.kind ? { kind: row.kind } : {}) }));
+          const meta = { count: list.length, ordering: 'id' };
+          if (parsed.searchParams.get('company')) meta.company = parsed.searchParams.get('company');
+          if (parsed.searchParams.get('status')) meta.status = parsed.searchParams.get('status');
+          return json(200, { ...meta, results: list });
+        }
+        return json(404, { form: ['missing'] });
+      },
+    });
+  client.seenDetail = null;
+  client.detailGets = [];
+  if (kind === 'memory') {
+    const original = client._readRefresh.bind(client);
+    client._readRefresh = async (entry) => {
+      client.seenDetail = entry.url;
+      if (String(entry.url).includes('/txns/1') || String(entry.url).includes('txns/1')) {
+        client.detailGets.push(entry.url);
+      }
+      return original(entry);
+    };
+  }
+  return client;
+}
+
+function racingHost(kind, { failFirstGet = false } = {}) {
+  const receipt = { id: 1, version: 7, memo: 'morning' };
+  let hold = null;
+  const held = deferred();
+  const host = {
+    posts: 0,
+    holdGets: false,
+    failFirstGet,
+    gets: 0,
+  };
+  host.waitForHeldGet = () => held.promise;
+  host.releaseGet = () => hold.release();
+
+  async function maybeHold(captured) {
+    host.gets += 1;
+    if (host.failFirstGet && host.gets === 1) {
+      const err = new Error('read failed');
+      err.status = 500;
+      throw err;
+    }
+    if (host.holdGets || (!host.failFirstGet && host.gets === 1 && host.posts === 1)) {
+      hold = deferred();
+      held.release();
+      await hold.promise;
+    }
+    return captured;
+  }
+
+  if (kind === 'memory') {
+    const client = new MemoryClient({ seed: { 'receipts/': [receipt] } });
+    const originalBatch = client.batch.bind(client);
+    client.batch = async (operations, options) => {
+      host.posts += 1;
+      return originalBatch(operations, options);
+    };
+    const originalUpdate = client._update.bind(client);
+    client._update = async (dataset, pk, data) => {
+      const row = await originalUpdate(dataset, pk, data);
+      receipt.memo = row.memo;
+      receipt.version = (receipt.version || 7) + 1;
+      row.version = receipt.version;
+      client._ensureStore('receipts/').set('1', { ...row, version: receipt.version });
+      return { ...row, version: receipt.version };
+    };
+    const originalRefresh = client._readRefresh.bind(client);
+    client._readRefresh = async (entry) => {
+      const item = await originalRefresh(entry);
+      if (item.kind === 'record') {
+        const captured = { ...item.record, version: receipt.version, memo: item.record.memo };
+        try {
+          await maybeHold(captured);
+        } catch (err) {
+          throw err;
+        }
+        return { ...item, record: captured };
+      }
+      return item;
+    };
+    host.client = client;
+    return host;
+  }
+
+  host.client = new RESTfulClient({
+    baseURL: '/api/',
+    fetchImpl: async (url, init = {}) => {
+      const method = String(init.method || 'GET').toUpperCase();
+      const path = new URL(String(url), 'http://dataset.test').pathname;
+      if (method === 'POST' && path.endsWith('/batch/')) {
+        host.posts += 1;
+        const op = JSON.parse(init.body)[0];
+        receipt.memo = op.data.memo;
+        receipt.version += 1;
+        return json(200, { results: [{ index: 0, method: op.method, url: op.url, status: 200, data: { ...receipt } }] });
+      }
+      if (method === 'PATCH' && path.endsWith('/receipts/1/')) {
+        const body = JSON.parse(init.body);
+        receipt.memo = body.memo;
+        receipt.version += 1;
+        return json(200, receipt);
+      }
+      if (method === 'GET' && path.endsWith('/receipts/1/')) {
+        const captured = { ...receipt };
+        try {
+          await maybeHold(captured);
+        } catch {
+          return json(500, { form: ['read failed'] });
+        }
+        return json(200, captured);
+      }
+      if (method === 'GET' && path.endsWith('/receipts/')) return json(200, [receipt]);
+      return json(404, { form: ['missing'] });
+    },
+  });
+  return host;
+}
+
+function projectionHost() {
+  const rows = new Map([
+    ['1', { id: 1, version: 4, lines: [20], title: 'edited-before' }],
+    ['2', { id: 2, version: 3, lines: [45, 67], title: 'other' }],
+  ]);
+  return {
+    fetchImpl: async (url, init = {}) => {
+      const method = String(init.method || 'GET').toUpperCase();
+      const parsed = new URL(String(url), 'http://dataset.test');
+      if (method === 'POST' && parsed.pathname.endsWith('/batch/')) {
+        const op = JSON.parse(init.body)[0];
+        const current = rows.get('1');
+        rows.set('1', { ...current, title: op.data.title, version: current.version + 1 });
+        return json(200, { results: [{ index: 0, method: op.method, url: op.url, status: 200, data: rows.get('1') }] });
+      }
+      if (method === 'GET' && parsed.pathname.endsWith('/receipts/1/')) return json(200, rows.get('1'));
+      if (method === 'GET' && parsed.pathname.endsWith('/receipts/2/')) return json(200, rows.get('2'));
+      if (method === 'GET' && parsed.pathname.endsWith('/receipts/')) {
+        const view = parsed.searchParams.get('view');
+        const list = [...rows.values()];
+        if (view === 'partial') return json(200, { view, results: list.map((row) => ({ id: row.id, title: row.title })) });
+        return json(200, list);
+      }
+      return json(404, { form: ['missing'] });
+    },
+  };
+}
+
+function deferred() {
+  let release;
+  const promise = new Promise((resolve) => { release = resolve; });
+  return { promise, release };
 }

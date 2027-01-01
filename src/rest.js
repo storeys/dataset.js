@@ -4,6 +4,7 @@
 import { BatchError, DatasetError } from './errors.js';
 import {
   asBatchError,
+  isListRefresh,
   isRecord,
   normalizeOperations,
   notifyError,
@@ -238,14 +239,6 @@ function listMeta(payload) {
   delete meta.results;
   delete meta.items;
   return Object.keys(meta).length ? meta : null;
-}
-
-function isListRefresh(entry) {
-  if (entry.scope != null) return true;
-  const url = String(entry.url);
-  if (url.includes('?')) return true;
-  const collection = entry.dataset.urlFor();
-  return url === collection || url.replace(/\/?$/, '/') === collection;
 }
 
 async function readPayload(response) {

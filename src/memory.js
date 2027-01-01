@@ -5,6 +5,7 @@ import {
   asBatchError,
   clone,
   coercePk,
+  isListRefresh,
   normalizeOperations,
   notifyError,
   publishBatch,
@@ -51,7 +52,7 @@ export class MemoryClient {
   async _readRefresh(entry) {
     const url = String(entry.url);
     const query = url.includes('?') ? url.slice(url.indexOf('?') + 1) : '';
-    if (entry.scope != null || query || url.replace(/\/?$/, '/') === entry.dataset.urlFor()) {
+    if (isListRefresh(entry)) {
       let rows = [...this._ensureStore(entry.dataset.resource).values()].map(clone);
       if (query) {
         const params = new URLSearchParams(query);
@@ -66,7 +67,7 @@ export class MemoryClient {
         meta: { count: rows.length },
       };
     }
-    const pk = url.split('/').filter(Boolean).pop();
+    const pk = recordPk(entry);
     return { kind: 'record', dataset: entry.dataset, record: await this._read(entry.dataset, pk) };
   }
 
@@ -162,6 +163,15 @@ function resolveMemoryTarget(client, url) {
   const created = path.endsWith('/') ? path : `${path}/`;
   client._ensureStore(created);
   return { resource: created, pk: null };
+}
+
+function recordPk(entry) {
+  const path = String(entry.url).split('?')[0].replace(/\/?$/, '/');
+  const base = String(entry.dataset.urlFor()).replace(/\/?$/, '/');
+  const rest = path.startsWith(base) ? path.slice(base.length) : path;
+  const pk = rest.split('/').filter(Boolean)[0];
+  if (!pk) throw new DatasetError('Refresh URL did not name a record', { url: entry.url, method: 'GET' });
+  return pk;
 }
 
 function snapshotStore(store) {

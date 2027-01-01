@@ -1,4 +1,4 @@
-import { Dataset } from './dataset.js';
+import { Dataset, noteConfirm } from './dataset.js';
 import { BatchError, RefreshError } from './errors.js';
 
 export function rememberDataset(client, resource, options) {
@@ -38,6 +38,17 @@ export function normalizeRefresh(refresh) {
   });
 }
 
+export function isListRefresh(entry) {
+  if (entry.scope != null) return true;
+  return refreshPath(entry.url) === refreshPath(entry.dataset.urlFor());
+}
+
+function refreshPath(url) {
+  const raw = String(url || '');
+  const path = /^https?:\/\//i.test(raw) ? new URL(raw).pathname : raw.split('?')[0];
+  return path.replace(/\/?$/, '/');
+}
+
 export function commitBatch(client, ops, results, refreshed = []) {
   const staged = stageBatch(client, results, refreshed);
   const batch = { id: ++client._batchSeq, operations: ops, results: staged.results };
@@ -49,6 +60,7 @@ export function commitBatch(client, ops, results, refreshed = []) {
     snap.dataset._snapshots.set(snap.scope, clone(snap.value));
   }
   client._publishSeq = (client._publishSeq || 0) + 1;
+  noteConfirm(client);
   for (const event of staged.events) {
     event.dataset._emit(event.type, event.pk, clone(event.record), {
       batch,
@@ -69,40 +81,51 @@ export function commitBatch(client, ops, results, refreshed = []) {
 export async function publishBatch(client, ops, results, refresh) {
   const requests = normalizeRefresh(refresh);
   if (!requests.length) return commitBatch(client, ops, results);
-  const publishSeq = client._publishSeq || 0;
+  const confirmSeq = client._confirmSeq || 0;
   try {
     const refreshed = await readRefresh(client, requests);
+    if ((client._confirmSeq || 0) !== confirmSeq) {
+      throw new RefreshError('Saved, but a newer confirmation superseded this refresh', {
+        method: 'GET',
+        retry: () => retryRefresh(client, ops, results, requests, confirmSeq),
+      });
+    }
     return commitBatch(client, ops, results, refreshed);
   } catch (err) {
+    if (err instanceof RefreshError) {
+      notifyError(client, ops, err);
+      throw err;
+    }
     const error = new RefreshError(err?.message || 'Saved, but refresh failed', {
       status: err?.status ?? null,
       url: err?.url ?? null,
       method: 'GET',
       body: err?.body ?? null,
-      retry: () => retryRefresh(client, ops, results, requests, publishSeq),
+      retry: () => retryRefresh(client, ops, results, requests, confirmSeq),
     });
     notifyError(client, ops, error);
     throw error;
   }
 }
 
-async function retryRefresh(client, ops, results, requests, publishSeq) {
-  if ((client._publishSeq || 0) !== publishSeq) {
+async function retryRefresh(client, ops, results, requests, confirmSeq) {
+  if ((client._confirmSeq || 0) !== confirmSeq) {
     return { batch: null, results: [], refresh: [], stale: true };
   }
   try {
     const refreshed = await readRefresh(client, requests);
-    if ((client._publishSeq || 0) !== publishSeq) {
+    if ((client._confirmSeq || 0) !== confirmSeq) {
       return { batch: null, results: [], refresh: [], stale: true };
     }
     return commitBatch(client, ops, results, refreshed);
   } catch (err) {
+    if (err instanceof RefreshError) throw err;
     throw new RefreshError(err?.message || 'Saved, but refresh failed', {
       status: err?.status ?? null,
       url: err?.url ?? null,
       method: 'GET',
       body: err?.body ?? null,
-      retry: () => retryRefresh(client, ops, results, requests, publishSeq),
+      retry: () => retryRefresh(client, ops, results, requests, confirmSeq),
     });
   }
 }
@@ -138,11 +161,9 @@ function stageBatch(client, results, refreshed) {
   }
 
   const snapshots = [];
-  const detailed = new Set();
   for (const item of refreshed) {
     if (item.kind === 'record') {
       const pk = item.dataset._pkOf(item.record);
-      detailed.add(recordKey(item.dataset, pk));
       remember(records, item.dataset, pk, item.record, false);
       for (const result of finalResults) {
         if (result.method === 'DELETE') continue;
@@ -164,14 +185,8 @@ function stageBatch(client, results, refreshed) {
           meta: clone(item.meta),
         },
       });
-      for (const row of item.rows) {
-        if (!isRecord(row, item.dataset.pkField)) continue;
-        const pk = row[item.dataset.pkField];
-        const key = recordKey(item.dataset, pk);
-        const staged = records.get(key);
-        if (staged?.remove || detailed.has(key)) continue;
-        remember(records, item.dataset, pk, row, false);
-      }
+      // Projection rows stay in the snapshot. Canonical records change only
+      // when that record is refreshed as a record.
     }
   }
 
