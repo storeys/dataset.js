@@ -204,6 +204,188 @@ test('batch does not issue independent writes', async () => {
   assert.deepEqual(transport.log.map((entry) => `${entry.method} ${entry.path}`), ['POST /api/batch/']);
 });
 
+test('REST writes keep confirmed fields for PATCH, PUT, and POST', async () => {
+  for (const method of ['PATCH', 'PUT', 'POST']) {
+    for (const shape of ['204', 'empty', 'full']) {
+      const transport = matrixTransport(shape);
+      const client = new RESTfulClient({ baseURL: '/api/', fetchImpl: transport });
+      const receipts = client.create_dataset('receipts/');
+      await receipts.browse();
+      if (method === 'POST') {
+        const created = await receipts.create({ payee: '  New   Shop ', title: 'Snack' });
+        assert.equal(created.payee, 'New Shop');
+        assert.equal(created.title, 'Snack');
+        assert.equal(receipts.peek(created.id).payee, 'New Shop');
+        assert.equal(receipts.peek(created.id).title, 'Snack');
+        assert.equal(receipts.peek(created.id).index, undefined);
+        assert.equal(receipts.peek(created.id).status, undefined);
+      } else {
+        const updated = method === 'PUT'
+          ? await putReceipt(client, receipts, { id: 1, payee: '  Juniper   Foods ', title: 'Coffee' })
+          : await receipts.update(1, { payee: '  Juniper   Foods ' });
+        assert.equal(updated.payee, 'Juniper Foods');
+        assert.equal(updated.title, 'Coffee');
+        assert.equal(receipts.peek(1).payee, 'Juniper Foods');
+        assert.equal(receipts.peek(1).title, 'Coffee');
+        assert.equal(receipts.peek(1).index, undefined);
+        assert.equal(receipts.peek(1).status, undefined);
+      }
+    }
+  }
+});
+
+test('REST batch writes keep confirmed fields for PATCH, PUT, and POST', async () => {
+  for (const method of ['PATCH', 'PUT', 'POST']) {
+    for (const shape of ['204', 'empty', 'full']) {
+      const transport = matrixTransport(shape);
+      const client = new RESTfulClient({ baseURL: '/api/', fetchImpl: transport });
+      const receipts = client.create_dataset('receipts/');
+      await receipts.browse();
+      const op = method === 'POST'
+        ? { method, url: receipts.urlFor(), data: { payee: '  New   Shop ', title: 'Snack' } }
+        : { method, url: receipts.urlFor(1), data: method === 'PUT'
+          ? { id: 1, payee: '  Juniper   Foods ', title: 'Coffee' }
+          : { payee: '  Juniper   Foods ' } };
+      const result = await client.batch([op]);
+      const row = method === 'POST' ? receipts.peek(result.results[0].data.id) : receipts.peek(1);
+      assert.equal(row.payee, method === 'POST' ? 'New Shop' : 'Juniper Foods');
+      assert.equal(row.title, method === 'POST' ? 'Snack' : 'Coffee');
+      assert.equal(row.index, undefined);
+      assert.equal(row.status, undefined);
+      assert.equal(row.method, undefined);
+    }
+  }
+});
+
+test('memory writes still return the full confirmed record', async () => {
+  const receipts = memoryClient().create_dataset('receipts/');
+  await receipts.browse();
+  const updated = await receipts.update(1, { payee: 'Juniper Foods' });
+  assert.equal(updated.payee, 'Juniper Foods');
+  assert.equal(updated.title, 'Coffee');
+  const created = await receipts.create({ payee: 'New Shop', title: 'Snack' });
+  assert.equal(created.title, 'Snack');
+  await clientBatchMemory();
+});
+
+test('an empty update keeps cached fields when the refetch fails', async () => {
+  const transport = matrixTransport('204', { failRead: true });
+  const client = new RESTfulClient({ baseURL: '/api/', fetchImpl: transport });
+  const receipts = client.create_dataset('receipts/');
+  await receipts.browse();
+  const updated = await receipts.update(1, { payee: 'Juniper Foods' });
+  assert.equal(updated.payee, 'Juniper Foods');
+  assert.equal(updated.title, 'Coffee');
+  assert.equal(receipts.peek(1).title, 'Coffee');
+});
+
+async function clientBatchMemory() {
+  const client = memoryClient();
+  const receipts = client.create_dataset('receipts/');
+  await receipts.browse();
+  await client.batch([
+    { method: 'PUT', url: receipts.urlFor(1), data: { id: 1, payee: 'Put Payee', title: 'Coffee' } },
+  ]);
+  assert.equal(receipts.peek(1).payee, 'Put Payee');
+  assert.equal(receipts.peek(1).title, 'Coffee');
+}
+
+async function putReceipt(client, receipts, data) {
+  const result = await client.batch([
+    { method: 'PUT', url: receipts.urlFor(data.id), data },
+  ]);
+  return result.results[0].data;
+}
+
+function matrixTransport(shape, { failRead = false } = {}) {
+  const store = new Map([
+    ['1', { id: 1, payee: 'Blue Bottle', title: 'Coffee' }],
+    ['2', { id: 2, payee: 'Office Depot', title: 'Paper' }],
+  ]);
+  let nextId = 3;
+  let reads = 0;
+
+  function normalize(row) {
+    const next = { ...row };
+    if (typeof next.payee === 'string') next.payee = next.payee.trim().replace(/\s+/g, ' ');
+    return next;
+  }
+
+  function json(status, body, headers = {}) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json', ...headers },
+    });
+  }
+
+  function writeResponse(row, { created = false } = {}) {
+    if (shape === 'full') return json(created ? 201 : 200, row);
+    const headers = created ? { Location: `/api/receipts/${row.id}/` } : {};
+    if (shape === '204') return new Response(null, { status: 204, headers });
+    return new Response('', { status: created ? 201 : 200, headers });
+  }
+
+  function batchResult(op, index, row) {
+    const result = {
+      index,
+      method: op.method,
+      url: op.method === 'POST' ? `/api/receipts/${row.id}/` : op.url,
+      status: shape === '204' ? 204 : 200,
+    };
+    if (shape === 'full') result.data = row;
+    return result;
+  }
+
+  return async function fetchImpl(url, init = {}) {
+    const method = String(init.method || 'GET').toUpperCase();
+    const path = String(url);
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (method === 'GET' && path.endsWith('/receipts/')) {
+      reads += 1;
+      if (failRead && reads > 1) return json(500, { form: ['read failed'] });
+      return json(200, [...store.values()]);
+    }
+    if (method === 'GET') {
+      reads += 1;
+      if (failRead && reads > 1) return json(500, { form: ['read failed'] });
+      const pk = path.split('/').filter(Boolean).pop();
+      const row = store.get(String(pk));
+      return row ? json(200, row) : json(404, { form: ['missing'] });
+    }
+    if (method === 'POST' && path.endsWith('/batch/')) {
+      const results = [];
+      for (const [index, op] of body.entries()) {
+        const opMethod = String(op.method || '').toUpperCase();
+        if (opMethod === 'POST') {
+          const row = normalize({ ...op.data, id: nextId++ });
+          store.set(String(row.id), row);
+          results.push(batchResult(op, index, row));
+        } else {
+          const pk = String(op.url).split('/').filter(Boolean).pop();
+          const current = store.get(pk);
+          const row = normalize(opMethod === 'PUT' ? { ...op.data, id: current.id } : { ...current, ...op.data, id: current.id });
+          store.set(pk, row);
+          results.push(batchResult(op, index, row));
+        }
+      }
+      return json(200, { results });
+    }
+    if (method === 'POST') {
+      const row = normalize({ ...body, id: nextId++ });
+      store.set(String(row.id), row);
+      return writeResponse(row, { created: true });
+    }
+    if (method === 'PATCH' || method === 'PUT') {
+      const pk = path.split('/').filter(Boolean).pop();
+      const current = store.get(String(pk));
+      const row = normalize(method === 'PUT' ? { ...body, id: current.id } : { ...current, ...body, id: current.id });
+      store.set(String(pk), row);
+      return writeResponse(row);
+    }
+    return json(405, { form: ['Method not allowed'] });
+  };
+}
+
 function memoryClient() {
   return new MemoryClient({
     seed: {
