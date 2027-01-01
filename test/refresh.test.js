@@ -11,6 +11,7 @@ test('a batch refresh publishes version 9, the final split, and both lists toget
   await receipts.browse({ payee: 'Blue Bottle', scope: 'blue-bottle' });
   await receipts.browse({ month: '2026-11', scope: 'november' });
   await lines.browse();
+  await receipts.read(1);
   assert.equal(receipts.peek(1).version, 7);
   assert.equal((await receipts.read(1)).version, 7);
 
@@ -47,6 +48,7 @@ test('a failed last read leaves confirmed state unchanged and retries without an
   await receipts.browse({ payee: 'Blue Bottle', scope: 'blue-bottle' });
   await receipts.browse({ month: '2026-11', scope: 'november' });
   await lines.browse();
+  await receipts.read(1);
   const events = [];
   receipts.bind('updated', () => events.push('receipt'));
   lines.bind('updated', () => events.push('line'));
@@ -88,6 +90,7 @@ test('a refresh retry does not restore older state over a newer save', async () 
   const lines = client.create_dataset('lines/');
   await receipts.browse({ payee: 'Blue Bottle', scope: 'blue-bottle' });
   await lines.browse();
+  await receipts.read(1);
 
   let failure = null;
   try {
@@ -120,6 +123,7 @@ test('a rejected batch with refresh leaves confirmed state unchanged', async () 
   const lines = client.create_dataset('lines/');
   await receipts.browse({ payee: 'Blue Bottle', scope: 'blue-bottle' });
   await lines.browse();
+  await receipts.read(1);
   const events = [];
   receipts.bind('updated', () => events.push('updated'));
   await assert.rejects(() => client.batch(editOps(receipts, lines), { refresh: refreshList(receipts, lines) }));
@@ -391,6 +395,197 @@ test('scoped list rows stay in the snapshot and do not replace canonical detail'
   assert.equal(observed.edited.title, 'edited');
   assert.equal(receipts.snapshot('partial').rows[0].version, undefined);
   assert.deepEqual(receipts.snapshot('partial').meta, { view: 'partial' });
+});
+
+test('reading another record does not strand a committed save or its retry', async () => {
+  for (const phase of ['refresh', 'retry']) {
+    const host = sharedReadHost({ failFirstDetail: phase === 'retry', autoHold: phase === 'refresh' });
+    const client = host.client;
+    const txns = client.create_dataset('txns/');
+    assert.equal((await txns.read(1)).version, 7);
+    const events = [];
+    txns.bind('updated', (pk, row) => events.push([pk, row.version]));
+
+    const detail = `${txns.urlFor(1)}register-detail/?company=2`;
+    let pending;
+    let failure = null;
+    if (phase === 'refresh') {
+      pending = client.batch([
+        { method: 'PATCH', url: txns.urlFor(1), data: { memo: 'saved' } },
+      ], { refresh: [{ dataset: txns, url: detail }] });
+      await host.waitForHeldGet();
+    } else {
+      try {
+        await client.batch([
+          { method: 'PATCH', url: txns.urlFor(1), data: { memo: 'saved' } },
+        ], { refresh: [{ dataset: txns, url: detail }] });
+      } catch (err) {
+        failure = err;
+      }
+      assert.equal(failure instanceof RefreshError, true);
+      host.holdGets = true;
+      pending = failure.retry();
+      await host.waitForHeldGet();
+    }
+
+    const other = await txns.read(2);
+    assert.equal(other.id, 2);
+    assert.deepEqual(other.lines, [45, 67]);
+    host.releaseGet();
+    const published = await pending;
+    assert.equal(published.stale, undefined);
+    assert.equal(host.posts, 1);
+    assert.equal(txns.peek(1).version, 8);
+    assert.equal(txns.peek(1).memo, 'saved');
+    assert.deepEqual(txns.peek(2), other);
+    assert.deepEqual(events, [[1, 8]]);
+  }
+});
+
+test('concurrent reads of other records stay intact across save, refresh, and retry', async () => {
+  for (const kind of ['rest', 'memory']) {
+    for (const phase of ['refresh', 'retry']) {
+      const host = sharedReadHost({ kind, failFirstDetail: phase === 'retry', autoHold: phase === 'refresh' });
+      const client = host.client;
+      const txns = client.create_dataset('txns/');
+      const notes = client.create_dataset('notes/');
+      await txns.read(1);
+      const events = [];
+      txns.bind('updated', (pk, row) => events.push(row.version));
+      const detail = `${txns.urlFor(1)}register-detail/?company=2`;
+
+      let pending;
+      if (phase === 'refresh') {
+        pending = client.batch([
+          { method: 'PATCH', url: txns.urlFor(1), data: { memo: 'saved' } },
+        ], {
+          refresh: [
+            { dataset: txns, url: detail },
+            { dataset: txns, url: `${txns.urlFor()}?company=2`, scope: 'company-2' },
+          ],
+        });
+        await host.waitForHeldGet();
+      } else {
+        let failure = null;
+        try {
+          await client.batch([
+            { method: 'PATCH', url: txns.urlFor(1), data: { memo: 'saved' } },
+          ], { refresh: [{ dataset: txns, url: detail }] });
+        } catch (err) {
+          failure = err;
+        }
+        host.holdGets = true;
+        pending = failure.retry();
+        await host.waitForHeldGet();
+      }
+
+      const other = await txns.read(2);
+      const note = await notes.read(9);
+      host.releaseGet();
+      const published = await pending;
+      assert.equal(published.stale, undefined);
+      assert.equal(host.posts, 1);
+      assert.equal(txns.peek(1).version, 8);
+      assert.deepEqual(txns.peek(2), other);
+      assert.deepEqual(notes.peek(9), note);
+      assert.deepEqual(events, [8]);
+      if (phase === 'refresh') {
+        assert.equal(txns.snapshot('company-2').meta.count, 2);
+        assert.deepEqual(txns.peek(2).lines, [45, 67]);
+      }
+    }
+  }
+});
+
+test('scoped browse keeps server membership and metadata without replacing detail', async () => {
+  for (const kind of ['rest', 'memory']) {
+    const host = sharedReadHost({ kind });
+    const client = host.client;
+    const txns = client.create_dataset('txns/');
+    const detail = await txns.read(2);
+    assert.equal(detail.version, 3);
+    assert.deepEqual(detail.lines, [45, 67]);
+    assert.equal(detail.title, 'other');
+
+    await client.batch([
+      { method: 'PATCH', url: txns.urlFor(1), data: { memo: 'saved' } },
+    ], {
+      refresh: [
+        { dataset: txns, url: `${txns.urlFor(1)}register-detail/?company=2` },
+        { dataset: txns, url: `${txns.urlFor()}?month=11`, scope: 'nov' },
+      ],
+    });
+    assert.deepEqual(txns.peek(2), detail);
+    assert.equal(txns.snapshot('nov').rows[0].id, 2);
+    assert.equal(txns.snapshot('nov').meta.count, 1);
+    assert.equal(txns.snapshot('nov').url, `${txns.urlFor()}?month=11`);
+
+    const listed = await txns.browse({ scope: 'nov', month: '11' });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].id, 2);
+    assert.deepEqual(txns.peek(2), detail);
+    assert.equal(txns.snapshot('nov').rows[0].id, 2);
+    if (kind === 'rest') {
+      assert.deepEqual(listed, [{ id: 2, title: 'other' }]);
+      assert.deepEqual(txns.snapshot('nov').rows, [{ id: 2, title: 'other' }]);
+      assert.deepEqual(txns.snapshot('nov').meta, { count: 1, month: '11' });
+    } else {
+      assert.equal(txns.snapshot('nov').meta.count, 1);
+    }
+    assert.equal(txns.snapshot('nov').url, `${txns.urlFor()}?month=11`);
+
+    await txns.browse({ scope: 'open', status: 'open' });
+    assert.equal(txns.snapshot('open').rows.length, 2);
+    assert.equal(txns.snapshot('open').meta.count, 2);
+    assert.deepEqual(txns.peek(2), detail);
+    assert.equal(txns.snapshot('nov').rows[0].id, 2);
+
+    const unscoped = await txns.browse();
+    assert.equal(unscoped.length, 2);
+    assert.equal(txns.peek(2).title, 'other');
+  }
+});
+
+test('browse, detail reads, and batch refresh keep scopes and canonical records apart', async () => {
+  const host = sharedReadHost();
+  const client = host.client;
+  const txns = client.create_dataset('txns/');
+  await txns.read(1);
+  await txns.read(2);
+  await txns.browse({ scope: 'nov', month: '11' });
+  await txns.browse({ scope: 'open', status: 'open' });
+  const openBefore = txns.snapshot('open');
+  const detailBefore = txns.peek(2);
+
+  host.autoHold = true;
+  host.holdGets = true;
+  const saving = client.batch([
+    { method: 'PATCH', url: txns.urlFor(1), data: { memo: 'saved' } },
+  ], {
+    refresh: [
+      { dataset: txns, url: `${txns.urlFor(1)}register-detail/?company=2` },
+      { dataset: txns, url: `${txns.urlFor()}?month=11`, scope: 'nov' },
+    ],
+  });
+  await host.waitForHeldGet();
+  await txns.read(2);
+  await txns.browse({ scope: 'open', status: 'open' });
+  host.releaseGet();
+  await saving;
+
+  assert.equal(txns.peek(1).version, 8);
+  assert.deepEqual(txns.peek(2), detailBefore);
+  assert.deepEqual(txns.snapshot('open').rows, openBefore.rows);
+  assert.equal(txns.snapshot('nov').url, `${txns.urlFor()}?month=11`);
+  assert.equal(txns.snapshot('nov').meta.count, 1);
+  assert.equal(host.posts, 1);
+
+  const fresh = await txns.read(1);
+  assert.equal(fresh.version, 8);
+  await txns.update(2, { title: 'renamed' });
+  assert.equal(txns.peek(2).title, 'renamed');
+  assert.deepEqual(txns.peek(2).lines, [45, 67]);
+  assert.equal(txns.snapshot('nov').rows[0].title, 'other');
 });
 
 function observe(receipts, lines) {
@@ -702,4 +897,128 @@ function deferred() {
   let release;
   const promise = new Promise((resolve) => { release = resolve; });
   return { promise, release };
+}
+
+function sharedReadHost({ kind = 'rest', failFirstDetail = false, autoHold = false } = {}) {
+  const txns = new Map([
+    ['1', { id: 1, version: 7, memo: 'morning', title: 'txn', company: 2, status: 'open', month: '10', lines: [11] }],
+    ['2', { id: 2, version: 3, lines: [45, 67], title: 'other', company: 2, status: 'open', month: '11' }],
+  ]);
+  const notes = new Map([
+    ['9', { id: 9, body: 'keep' }],
+  ]);
+  let hold = null;
+  const held = deferred();
+  const host = {
+    posts: 0,
+    holdGets: false,
+    autoHold,
+    failFirstDetail,
+    detailGets: 0,
+  };
+  host.waitForHeldGet = () => held.promise;
+  host.releaseGet = () => hold.release();
+
+  async function maybeHold(captured) {
+    host.detailGets += 1;
+    if (host.failFirstDetail && host.detailGets === 1) {
+      const err = new Error('detail failed');
+      err.status = 500;
+      throw err;
+    }
+    if (host.holdGets || (host.autoHold && !host.failFirstDetail && host.detailGets === 1 && host.posts === 1)) {
+      hold = deferred();
+      held.release();
+      await hold.promise;
+    }
+    return captured;
+  }
+
+  if (kind === 'memory') {
+    const client = new MemoryClient({
+      seed: {
+        'txns/': [...txns.values()],
+        'notes/': [...notes.values()],
+      },
+    });
+    const originalBatch = client.batch.bind(client);
+    client.batch = async (operations, options) => {
+      host.posts += 1;
+      return originalBatch(operations, options);
+    };
+    const originalUpdate = client._update.bind(client);
+    client._update = async (dataset, pk, data) => {
+      const row = await originalUpdate(dataset, pk, data);
+      if (dataset.resource === 'txns/' && String(pk) === '1') {
+        const next = { ...row, version: 8 };
+        client._ensureStore('txns/').set('1', next);
+        return next;
+      }
+      return row;
+    };
+    const originalRefresh = client._readRefresh.bind(client);
+    client._readRefresh = async (entry) => {
+      const item = await originalRefresh(entry);
+      if (item.kind === 'record' && String(item.record.id) === '1') {
+        const captured = { ...item.record };
+        try {
+          await maybeHold(captured);
+        } catch (err) {
+          throw err;
+        }
+        return { ...item, record: captured };
+      }
+      return item;
+    };
+    host.client = client;
+    return host;
+  }
+
+  host.client = new RESTfulClient({
+    baseURL: '/api/',
+    fetchImpl: async (url, init = {}) => {
+      const method = String(init.method || 'GET').toUpperCase();
+      const parsed = new URL(String(url), 'http://dataset.test');
+      const path = parsed.pathname;
+      if (method === 'POST' && path.endsWith('/batch/')) {
+        host.posts += 1;
+        const op = JSON.parse(init.body)[0];
+        const current = txns.get('1');
+        txns.set('1', { ...current, memo: op.data.memo ?? current.memo, version: 8 });
+        return json(200, { results: [{ index: 0, method: op.method, url: op.url, status: 200, data: txns.get('1') }] });
+      }
+      if (method === 'PATCH' && path.endsWith('/txns/2/')) {
+        const body = JSON.parse(init.body);
+        const current = txns.get('2');
+        txns.set('2', { ...current, ...body, id: 2 });
+        return json(200, txns.get('2'));
+      }
+      if (method === 'GET' && path.endsWith('/notes/9/')) return json(200, notes.get('9'));
+      if (method === 'GET' && (path.endsWith('/txns/2/') || path.endsWith('/txns/1/'))) {
+        const pk = path.endsWith('/txns/2/') ? '2' : '1';
+        return json(200, txns.get(pk));
+      }
+      if (method === 'GET' && path.includes('/register-detail/')) {
+        const captured = { ...txns.get('1') };
+        try {
+          await maybeHold(captured);
+        } catch {
+          return json(500, { form: ['detail failed'] });
+        }
+        return json(200, captured);
+      }
+      if (method === 'GET' && path.endsWith('/txns/')) {
+        if (parsed.searchParams.get('month') === '11') {
+          return json(200, { count: 1, month: '11', results: [{ id: 2, title: 'other' }] });
+        }
+        if (parsed.searchParams.get('company') === '2' || parsed.searchParams.get('status') === 'open') {
+          const rows = [...txns.values()].map((row) => ({ id: row.id, title: row.title, company: row.company, status: row.status }));
+          return json(200, { count: rows.length, results: rows });
+        }
+        return json(200, [...txns.values()]);
+      }
+      return json(404, { form: ['missing'] });
+    },
+  });
+  return host;
 }

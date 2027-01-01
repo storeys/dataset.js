@@ -71,8 +71,15 @@ export class MemoryClient {
     return { kind: 'record', dataset: entry.dataset, record: await this._read(entry.dataset, pk) };
   }
 
-  async _browse(dataset) {
-    return [...this._ensureStore(dataset.resource).values()].map(clone);
+  async _browse(dataset, filters, { scoped = false } = {}) {
+    let rows = [...this._ensureStore(dataset.resource).values()].map(clone);
+    const query = scoped ? browseQuery(filters) : '';
+    if (query) {
+      const params = new URLSearchParams(query);
+      rows = rows.filter((row) => [...params.entries()].every(([key, value]) => String(row[key]) === value));
+    }
+    const url = query ? `${dataset.urlFor()}?${query}` : dataset.urlFor();
+    return { rows, meta: scoped ? { count: rows.length } : null, url };
   }
 
   async _read(dataset, pk) {
@@ -163,6 +170,14 @@ function resolveMemoryTarget(client, url) {
   const created = path.endsWith('/') ? path : `${path}/`;
   client._ensureStore(created);
   return { resource: created, pk: null };
+}
+
+function browseQuery(filters) {
+  if (!filters || typeof filters !== 'object' || typeof filters === 'function') return '';
+  if (filters.urlsearch) return String(filters.urlsearch);
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) params.set(key, value);
+  return params.toString();
 }
 
 function recordPk(entry) {

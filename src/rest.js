@@ -99,7 +99,7 @@ export class RESTfulClient {
   async _browse(dataset, filters) {
     const url = withQuery(dataset.urlFor(), filters);
     const payload = await this._send('GET', url);
-    return listFromPayload(payload);
+    return { rows: listFromPayload(payload), meta: listMeta(payload), url };
   }
 
   async _read(dataset, pk) {

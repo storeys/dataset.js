@@ -16,22 +16,28 @@ export class Dataset {
       ? String(filters.scope)
       : null;
     const query = scope ? omitScope(filters) : filters;
-    const rows = await this.client._browse(this, query);
+    const listed = await this.client._browse(this, query, { scoped: Boolean(scope) });
+    const rows = Array.isArray(listed) ? listed : listed.rows;
+    if (scope) {
+      const snapshot = {
+        scope,
+        url: listed.url || this.urlFor(),
+        rows: rows.map(clone),
+        meta: listed.meta == null ? null : clone(listed.meta),
+      };
+      this._snapshots.set(scope, snapshot);
+      noteWrites(this.client, [scopeWriteKey(this, scope)]);
+      return rows.map(clone);
+    }
     const list = [];
+    const keys = [];
     for (const row of rows) {
       const pk = this._pkOf(row);
       this._records.set(String(pk), clone(row));
+      keys.push(recordWriteKey(this, pk));
       if (!query || matchFilters(row, query)) list.push(clone(row));
     }
-    if (scope) {
-      this._snapshots.set(scope, {
-        scope,
-        url: this.urlFor(),
-        rows: list.map(clone),
-        meta: null,
-      });
-    }
-    noteConfirm(this.client);
+    noteWrites(this.client, keys);
     return list;
   }
 
@@ -45,7 +51,6 @@ export class Dataset {
     if (this._records.has(key)) return clone(this._records.get(key));
     const row = await this.client._read(this, pk);
     this._records.set(key, clone(row));
-    noteConfirm(this.client);
     return clone(row);
   }
 
@@ -106,13 +111,13 @@ export class Dataset {
   _applyAdded(row, event) {
     const pk = this._pkOf(row);
     this._records.set(String(pk), clone(row));
-    noteConfirm(this.client);
+    noteWrites(this.client, [recordWriteKey(this, pk)]);
     this._emit('added', pk, clone(row), { ...event, type: 'added', previous: null });
   }
 
   _applyUpdated(pk, row, previous, event) {
     this._records.set(String(pk), clone(row));
-    noteConfirm(this.client);
+    noteWrites(this.client, [recordWriteKey(this, pk)]);
     this._emit('updated', pk, clone(row), {
       ...event,
       type: 'updated',
@@ -122,7 +127,7 @@ export class Dataset {
 
   _applyRemoved(pk, previous, event) {
     this._records.delete(String(pk));
-    noteConfirm(this.client);
+    noteWrites(this.client, [recordWriteKey(this, pk)]);
     this._emit('removed', pk, previous ? clone(previous) : null, {
       ...event,
       type: 'removed',
@@ -162,7 +167,33 @@ function omitScope(filters) {
   return query;
 }
 
-export function noteConfirm(client) {
-  if (!client) return;
-  client._confirmSeq = (client._confirmSeq || 0) + 1;
+export function recordWriteKey(dataset, pk) {
+  return `record:${dataset.resource}#${pk}`;
+}
+
+export function scopeWriteKey(dataset, scope) {
+  return `scope:${dataset.resource}#${scope}`;
+}
+
+export function noteWrites(client, keys) {
+  if (!client || !keys?.length) return;
+  if (!client._writeGen) client._writeGen = new Map();
+  for (const key of keys) {
+    client._writeGen.set(key, (client._writeGen.get(key) || 0) + 1);
+  }
+}
+
+export function captureWrites(client, keys) {
+  const gen = client._writeGen || new Map();
+  const captured = new Map();
+  for (const key of keys) captured.set(key, gen.get(key) || 0);
+  return captured;
+}
+
+export function writesChanged(client, captured) {
+  const gen = client._writeGen || new Map();
+  for (const [key, value] of captured.entries()) {
+    if ((gen.get(key) || 0) !== value) return true;
+  }
+  return false;
 }

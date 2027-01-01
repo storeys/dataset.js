@@ -1,4 +1,11 @@
-import { Dataset, noteConfirm } from './dataset.js';
+import {
+  Dataset,
+  captureWrites,
+  noteWrites,
+  recordWriteKey,
+  scopeWriteKey,
+  writesChanged,
+} from './dataset.js';
 import { BatchError, RefreshError } from './errors.js';
 
 export function rememberDataset(client, resource, options) {
@@ -60,7 +67,10 @@ export function commitBatch(client, ops, results, refreshed = []) {
     snap.dataset._snapshots.set(snap.scope, clone(snap.value));
   }
   client._publishSeq = (client._publishSeq || 0) + 1;
-  noteConfirm(client);
+  noteWrites(client, [
+    ...staged.records.map((write) => recordWriteKey(write.dataset, write.pk)),
+    ...staged.snapshots.map((snap) => scopeWriteKey(snap.dataset, snap.scope)),
+  ]);
   for (const event of staged.events) {
     event.dataset._emit(event.type, event.pk, clone(event.record), {
       batch,
@@ -81,13 +91,22 @@ export function commitBatch(client, ops, results, refreshed = []) {
 export async function publishBatch(client, ops, results, refresh) {
   const requests = normalizeRefresh(refresh);
   if (!requests.length) return commitBatch(client, ops, results);
-  const confirmSeq = client._confirmSeq || 0;
+  const keys = publishWriteKeys(client, ops, results, requests);
+  const writes = captureWrites(client, keys.records);
+  const scopes = captureWrites(client, keys.scopes);
   try {
-    const refreshed = await readRefresh(client, requests);
-    if ((client._confirmSeq || 0) !== confirmSeq) {
+    let refreshed = await readRefresh(client, requests);
+    if (writesChanged(client, writes)) {
       throw new RefreshError('Saved, but a newer confirmation superseded this refresh', {
         method: 'GET',
-        retry: () => retryRefresh(client, ops, results, requests, confirmSeq),
+        retry: () => retryRefresh(client, ops, results, requests, writes, scopes),
+      });
+    }
+    if (writesChanged(client, scopes)) refreshed = await readRefresh(client, requests);
+    if (writesChanged(client, writes)) {
+      throw new RefreshError('Saved, but a newer confirmation superseded this refresh', {
+        method: 'GET',
+        retry: () => retryRefresh(client, ops, results, requests, writes, scopes),
       });
     }
     return commitBatch(client, ops, results, refreshed);
@@ -101,20 +120,24 @@ export async function publishBatch(client, ops, results, refresh) {
       url: err?.url ?? null,
       method: 'GET',
       body: err?.body ?? null,
-      retry: () => retryRefresh(client, ops, results, requests, confirmSeq),
+      retry: () => retryRefresh(client, ops, results, requests, writes, scopes),
     });
     notifyError(client, ops, error);
     throw error;
   }
 }
 
-async function retryRefresh(client, ops, results, requests, confirmSeq) {
-  if ((client._confirmSeq || 0) !== confirmSeq) {
+async function retryRefresh(client, ops, results, requests, writes, scopes) {
+  if (writesChanged(client, writes)) {
     return { batch: null, results: [], refresh: [], stale: true };
   }
   try {
-    const refreshed = await readRefresh(client, requests);
-    if ((client._confirmSeq || 0) !== confirmSeq) {
+    let refreshed = await readRefresh(client, requests);
+    if (writesChanged(client, writes)) {
+      return { batch: null, results: [], refresh: [], stale: true };
+    }
+    if (writesChanged(client, scopes)) refreshed = await readRefresh(client, requests);
+    if (writesChanged(client, writes)) {
       return { batch: null, results: [], refresh: [], stale: true };
     }
     return commitBatch(client, ops, results, refreshed);
@@ -125,9 +148,40 @@ async function retryRefresh(client, ops, results, requests, confirmSeq) {
       url: err?.url ?? null,
       method: 'GET',
       body: err?.body ?? null,
-      retry: () => retryRefresh(client, ops, results, requests, confirmSeq),
+      retry: () => retryRefresh(client, ops, results, requests, writes, scopes),
     });
   }
+}
+
+function publishWriteKeys(client, ops, results, requests) {
+  const records = new Set();
+  const scopes = new Set();
+  for (let index = 0; index < ops.length; index += 1) {
+    const op = ops[index];
+    const dataset = datasetForUrl(client, op.url);
+    if (!dataset) continue;
+    const pk = op.method === 'POST'
+      ? results[index]?.data?.[dataset.pkField]
+      : (results[index]?.data?.[dataset.pkField] ?? pkFromUrl(op.url));
+    if (pk != null) records.add(recordWriteKey(dataset, pk));
+  }
+  for (const request of requests) {
+    if (isListRefresh(request)) {
+      scopes.add(scopeWriteKey(request.dataset, request.scope || request.url));
+    } else {
+      const pk = refreshRecordPk(request);
+      if (pk != null) records.add(recordWriteKey(request.dataset, pk));
+    }
+  }
+  return { records: [...records], scopes: [...scopes] };
+}
+
+function refreshRecordPk(entry) {
+  const path = refreshPath(entry.url);
+  const base = refreshPath(entry.dataset.urlFor());
+  const rest = path.startsWith(base) ? path.slice(base.length) : path;
+  const pk = rest.split('/').filter(Boolean)[0];
+  return pk == null ? null : coercePk(pk);
 }
 
 async function readRefresh(client, requests) {
