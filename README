@@ -13,7 +13,9 @@ The 2015 callback build is still `src/js/cacheca.js`. It needs jQuery. New calle
 - Successful writes update the cache before those events. A reader in the first observer already sees the committed values.
 - A create or update that returns the full record writes that record. A 204 or empty body does not replace cached fields with response metadata. The client keeps the confirmed record, refetching it when the host omitted the body. A create with no record needs a `Location` or a result URL that names the new primary key.
 - `client.batch(operations)` sends one result for operations across datasets. It does not turn a batch into a series of independent writes. Each operation keeps its index, method, and url so a rejection can be mapped back to the submitted group.
+- `client.batch(operations, { refresh })` keeps that write, then reads the URLs the app names. Fresh records replace intermediate batch replies for the same identity. Query-scoped lists are stored with `dataset.snapshot(scope)`, including membership, order, and metadata. The first observer sees the refreshed records and lists together.
 - A rejected batch leaves the cache unchanged and calls `bind('error', …)` with a structured `BatchError`.
+- If the write commits and a refresh read fails, confirmed state stays unchanged, no success event fires, and `RefreshError` offers a read-only `retry()`. Retry does not POST again, and it does not write an older refresh over a newer save.
 
 ```js
 import { MemoryClient, RESTfulClient } from './src/index.js';
@@ -35,6 +37,17 @@ await client.batch([
   { method: 'PATCH', url: receipts.urlFor(345), data: { payee: 'Juniper Foods' } },
   { method: 'PATCH', url: lines.urlFor(124), data: { account: 89 } },
 ]);
+
+await client.batch([
+  { method: 'PATCH', url: receipts.urlFor(345), data: { memo: 'evening' } },
+  { method: 'PATCH', url: lines.urlFor(124), data: { account: 89 } },
+], {
+  refresh: [
+    { dataset: receipts, url: receipts.urlFor(345) },
+    { dataset: lines, url: lines.urlFor(124) },
+    { dataset: receipts, url: `${receipts.urlFor()}?month=2026-11`, scope: 'november' },
+  ],
+});
 ```
 
 `RESTfulClient` posts a batch to `batch/` under `baseURL` unless you pass `batchURL`. Pass `fetchImpl` to stand in for the host. `example/transport.js` is a test double: all-or-nothing batches, optional rejection of a later operation, and payee normalization. The real host still authorizes each operation and owns the database transaction.

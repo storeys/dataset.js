@@ -1,5 +1,5 @@
 import { Dataset } from './dataset.js';
-import { BatchError } from './errors.js';
+import { BatchError, RefreshError } from './errors.js';
 
 export function rememberDataset(client, resource, options) {
   const key = slashResource(resource);
@@ -23,45 +23,204 @@ export function normalizeOperations(operations) {
   });
 }
 
-export function commitBatch(client, ops, results) {
-  const batch = { id: ++client._batchSeq, operations: ops, results };
-  const pending = [];
-  for (const result of results) {
+export function normalizeRefresh(refresh) {
+  if (refresh == null) return [];
+  if (!Array.isArray(refresh)) throw new TypeError('batch refresh must be a list');
+  return refresh.map((entry, index) => {
+    if (!entry?.dataset || !entry.url) {
+      throw new TypeError(`refresh ${index} needs a dataset and a url`);
+    }
+    return {
+      dataset: entry.dataset,
+      url: String(entry.url),
+      scope: entry.scope == null ? null : String(entry.scope),
+    };
+  });
+}
+
+export function commitBatch(client, ops, results, refreshed = []) {
+  const staged = stageBatch(client, results, refreshed);
+  const batch = { id: ++client._batchSeq, operations: ops, results: staged.results };
+  for (const write of staged.records) {
+    if (write.remove) write.dataset._records.delete(String(write.pk));
+    else write.dataset._records.set(String(write.pk), clone(write.record));
+  }
+  for (const snap of staged.snapshots) {
+    snap.dataset._snapshots.set(snap.scope, clone(snap.value));
+  }
+  client._publishSeq = (client._publishSeq || 0) + 1;
+  for (const event of staged.events) {
+    event.dataset._emit(event.type, event.pk, clone(event.record), {
+      batch,
+      type: event.type,
+      previous: event.previous,
+    });
+  }
+  for (const snap of staged.snapshots) {
+    snap.dataset._emit('refreshed', snap.scope, clone(snap.value), {
+      batch,
+      type: 'refreshed',
+      previous: snap.previous,
+    });
+  }
+  return { batch: batch.id, results: staged.results, refresh: staged.snapshots.map((snap) => clone(snap.value)) };
+}
+
+export async function publishBatch(client, ops, results, refresh) {
+  const requests = normalizeRefresh(refresh);
+  if (!requests.length) return commitBatch(client, ops, results);
+  const publishSeq = client._publishSeq || 0;
+  try {
+    const refreshed = await readRefresh(client, requests);
+    return commitBatch(client, ops, results, refreshed);
+  } catch (err) {
+    const error = new RefreshError(err?.message || 'Saved, but refresh failed', {
+      status: err?.status ?? null,
+      url: err?.url ?? null,
+      method: 'GET',
+      body: err?.body ?? null,
+      retry: () => retryRefresh(client, ops, results, requests, publishSeq),
+    });
+    notifyError(client, ops, error);
+    throw error;
+  }
+}
+
+async function retryRefresh(client, ops, results, requests, publishSeq) {
+  if ((client._publishSeq || 0) !== publishSeq) {
+    return { batch: null, results: [], refresh: [], stale: true };
+  }
+  try {
+    const refreshed = await readRefresh(client, requests);
+    if ((client._publishSeq || 0) !== publishSeq) {
+      return { batch: null, results: [], refresh: [], stale: true };
+    }
+    return commitBatch(client, ops, results, refreshed);
+  } catch (err) {
+    throw new RefreshError(err?.message || 'Saved, but refresh failed', {
+      status: err?.status ?? null,
+      url: err?.url ?? null,
+      method: 'GET',
+      body: err?.body ?? null,
+      retry: () => retryRefresh(client, ops, results, requests, publishSeq),
+    });
+  }
+}
+
+async function readRefresh(client, requests) {
+  const refreshed = [];
+  for (const request of requests) {
+    refreshed.push(await client._readRefresh(request));
+  }
+  return refreshed;
+}
+
+function stageBatch(client, results, refreshed) {
+  const records = new Map();
+  const events = [];
+  const finalResults = results.map((result) => ({ ...result, data: clone(result.data) }));
+
+  for (const result of finalResults) {
     const dataset = datasetForUrl(client, result.url);
     if (!dataset) continue;
     if (result.method === 'POST') {
       const pk = dataset._pkOf(result.data);
-      dataset._records.set(String(pk), clone(result.data));
-      pending.push(() => dataset._emit('added', pk, clone(result.data), {
-        batch,
-        type: 'added',
-        previous: null,
-      }));
+      remember(records, dataset, pk, result.data, false);
     } else if (result.method === 'DELETE') {
       const pk = result.data?.[dataset.pkField] ?? pkFromUrl(result.url);
-      const previous = dataset.peek(pk);
-      dataset._records.delete(String(pk));
-      pending.push(() => dataset._emit('removed', pk, previous, {
-        batch,
-        type: 'removed',
-        previous,
-      }));
+      remember(records, dataset, pk, null, true);
     } else {
       if (!isRecord(result.data, dataset.pkField)) {
         throw new TypeError(`batch ${result.method} ${result.url} needs a confirmed record`);
       }
-      const pk = result.data[dataset.pkField];
-      const previous = dataset.peek(pk);
-      dataset._records.set(String(pk), clone(result.data));
-      pending.push(() => dataset._emit('updated', pk, clone(result.data), {
-        batch,
-        type: 'updated',
-        previous,
-      }));
+      remember(records, dataset, result.data[dataset.pkField], result.data, false);
     }
   }
-  for (const notify of pending) notify();
-  return { batch: batch.id, results };
+
+  const snapshots = [];
+  const detailed = new Set();
+  for (const item of refreshed) {
+    if (item.kind === 'record') {
+      const pk = item.dataset._pkOf(item.record);
+      detailed.add(recordKey(item.dataset, pk));
+      remember(records, item.dataset, pk, item.record, false);
+      for (const result of finalResults) {
+        if (result.method === 'DELETE') continue;
+        const dataset = datasetForUrl(client, result.url);
+        if (dataset === item.dataset && String(result.data?.[dataset.pkField]) === String(pk)) {
+          result.data = clone(item.record);
+        }
+      }
+    } else {
+      const previous = item.dataset.snapshot(item.scope);
+      snapshots.push({
+        dataset: item.dataset,
+        scope: item.scope,
+        previous,
+        value: {
+          scope: item.scope,
+          url: item.url,
+          rows: item.rows.map(clone),
+          meta: clone(item.meta),
+        },
+      });
+      for (const row of item.rows) {
+        if (!isRecord(row, item.dataset.pkField)) continue;
+        const pk = row[item.dataset.pkField];
+        const key = recordKey(item.dataset, pk);
+        const staged = records.get(key);
+        if (staged?.remove || detailed.has(key)) continue;
+        remember(records, item.dataset, pk, row, false);
+      }
+    }
+  }
+
+  for (const result of finalResults) {
+    const dataset = datasetForUrl(client, result.url);
+    if (!dataset) continue;
+    if (result.method === 'POST') {
+      const pk = dataset._pkOf(result.data);
+      const record = records.get(recordKey(dataset, pk))?.record ?? result.data;
+      events.push({ dataset, type: 'added', pk, record, previous: null });
+    } else if (result.method === 'DELETE') {
+      const pk = result.data?.[dataset.pkField] ?? pkFromUrl(result.url);
+      events.push({ dataset, type: 'removed', pk, record: dataset.peek(pk), previous: dataset.peek(pk) });
+    } else {
+      const pk = result.data[dataset.pkField];
+      const record = records.get(recordKey(dataset, pk))?.record ?? result.data;
+      events.push({ dataset, type: 'updated', pk, record, previous: dataset.peek(pk) });
+    }
+  }
+
+  for (const item of refreshed) {
+    if (item.kind !== 'record') continue;
+    const pk = item.dataset._pkOf(item.record);
+    const already = events.some((event) => event.dataset === item.dataset && String(event.pk) === String(pk));
+    if (already) continue;
+    const previous = item.dataset.peek(pk);
+    events.push({
+      dataset: item.dataset,
+      type: previous ? 'updated' : 'added',
+      pk,
+      record: item.record,
+      previous,
+    });
+  }
+
+  return { records: [...records.values()], events, snapshots, results: finalResults };
+}
+
+function remember(records, dataset, pk, record, remove) {
+  records.set(recordKey(dataset, pk), {
+    dataset,
+    pk,
+    record: record == null ? null : clone(record),
+    remove,
+  });
+}
+
+function recordKey(dataset, pk) {
+  return `${dataset.resource}#${pk}`;
 }
 
 export function notifyError(client, ops, error) {

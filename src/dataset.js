@@ -7,18 +7,36 @@ export class Dataset {
     this.resource = resource;
     this.pkField = pkField;
     this._records = new Map();
+    this._snapshots = new Map();
     this._listeners = new Map();
   }
 
   async browse(filters = null) {
-    const rows = await this.client._browse(this, filters);
+    const scope = filters && typeof filters === 'object' && filters.scope != null
+      ? String(filters.scope)
+      : null;
+    const query = scope ? omitScope(filters) : filters;
+    const rows = await this.client._browse(this, query);
     const list = [];
     for (const row of rows) {
       const pk = this._pkOf(row);
       this._records.set(String(pk), clone(row));
-      if (!filters || matchFilters(row, filters)) list.push(clone(row));
+      if (!query || matchFilters(row, query)) list.push(clone(row));
+    }
+    if (scope) {
+      this._snapshots.set(scope, {
+        scope,
+        url: this.urlFor(),
+        rows: list.map(clone),
+        meta: null,
+      });
     }
     return list;
+  }
+
+  snapshot(scope) {
+    const snap = this._snapshots.get(String(scope));
+    return snap ? clone(snap) : null;
   }
 
   async read(pk) {
@@ -131,4 +149,10 @@ function clone(value) {
 function matchFilters(row, filters) {
   if (typeof filters === 'function') return filters(row);
   return Object.entries(filters).every(([key, value]) => row[key] === value);
+}
+
+function omitScope(filters) {
+  const query = { ...filters };
+  delete query.scope;
+  return query;
 }

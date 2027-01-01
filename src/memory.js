@@ -5,9 +5,9 @@ import {
   asBatchError,
   clone,
   coercePk,
-  commitBatch,
   normalizeOperations,
   notifyError,
+  publishBatch,
   rememberDataset,
   slashResource,
 } from './shared.js';
@@ -29,7 +29,7 @@ export class MemoryClient {
     return rememberDataset(this, resource, options);
   }
 
-  async batch(operations) {
+  async batch(operations, options = {}) {
     const ops = normalizeOperations(operations);
     const snapshot = snapshotStore(this._store);
     const results = [];
@@ -45,7 +45,29 @@ export class MemoryClient {
       notifyError(this, ops, error);
       throw error;
     }
-    return commitBatch(this, ops, results);
+    return publishBatch(this, ops, results, options.refresh);
+  }
+
+  async _readRefresh(entry) {
+    const url = String(entry.url);
+    const query = url.includes('?') ? url.slice(url.indexOf('?') + 1) : '';
+    if (entry.scope != null || query || url.replace(/\/?$/, '/') === entry.dataset.urlFor()) {
+      let rows = [...this._ensureStore(entry.dataset.resource).values()].map(clone);
+      if (query) {
+        const params = new URLSearchParams(query);
+        rows = rows.filter((row) => [...params.entries()].every(([key, value]) => String(row[key]) === value));
+      }
+      return {
+        kind: 'list',
+        dataset: entry.dataset,
+        scope: entry.scope || entry.url,
+        url: entry.url,
+        rows,
+        meta: { count: rows.length },
+      };
+    }
+    const pk = url.split('/').filter(Boolean).pop();
+    return { kind: 'record', dataset: entry.dataset, record: await this._read(entry.dataset, pk) };
   }
 
   async _browse(dataset) {

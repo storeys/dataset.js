@@ -4,10 +4,10 @@
 import { BatchError, DatasetError } from './errors.js';
 import {
   asBatchError,
-  commitBatch,
   isRecord,
   normalizeOperations,
   notifyError,
+  publishBatch,
   rememberDataset,
   slashResource,
   writePayload,
@@ -36,7 +36,7 @@ export class RESTfulClient {
     return rememberDataset(this, resource, options);
   }
 
-  async batch(operations) {
+  async batch(operations, options = {}) {
     const ops = normalizeOperations(operations);
     const url = this._batchUrl();
     let payload;
@@ -70,7 +70,29 @@ export class RESTfulClient {
         status: result.status ?? 200,
       });
     }
-    return commitBatch(this, ops, normalized);
+    return publishBatch(this, ops, normalized, options.refresh);
+  }
+
+  async _readRefresh(entry) {
+    const payload = await this._send('GET', entry.url);
+    if (isListRefresh(entry)) {
+      return {
+        kind: 'list',
+        dataset: entry.dataset,
+        scope: entry.scope || entry.url,
+        url: entry.url,
+        rows: listFromPayload(payload),
+        meta: listMeta(payload),
+      };
+    }
+    if (!isRecord(payload, entry.dataset.pkField)) {
+      throw new DatasetError('Refresh response was not a record', {
+        url: entry.url,
+        method: 'GET',
+        body: payload,
+      });
+    }
+    return { kind: 'record', dataset: entry.dataset, record: payload };
   }
 
   async _browse(dataset, filters) {
@@ -208,6 +230,22 @@ function listFromPayload(payload) {
   if (Array.isArray(payload?.results)) return payload.results;
   if (Array.isArray(payload?.items)) return payload.items;
   throw new DatasetError('Browse response was not a list', { body: payload });
+}
+
+function listMeta(payload) {
+  if (payload == null || Array.isArray(payload) || typeof payload !== 'object') return null;
+  const meta = { ...payload };
+  delete meta.results;
+  delete meta.items;
+  return Object.keys(meta).length ? meta : null;
+}
+
+function isListRefresh(entry) {
+  if (entry.scope != null) return true;
+  const url = String(entry.url);
+  if (url.includes('?')) return true;
+  const collection = entry.dataset.urlFor();
+  return url === collection || url.replace(/\/?$/, '/') === collection;
 }
 
 async function readPayload(response) {
