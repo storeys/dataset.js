@@ -7,18 +7,43 @@ export class Dataset {
     this.resource = resource;
     this.pkField = pkField;
     this._records = new Map();
+    this._snapshots = new Map();
     this._listeners = new Map();
   }
 
   async browse(filters = null) {
-    const rows = await this.client._browse(this, filters);
+    const scope = filters && typeof filters === 'object' && filters.scope != null
+      ? String(filters.scope)
+      : null;
+    const query = scope ? omitScope(filters) : filters;
+    const listed = await this.client._browse(this, query, { scoped: Boolean(scope) });
+    const rows = Array.isArray(listed) ? listed : listed.rows;
+    if (scope) {
+      const snapshot = {
+        scope,
+        url: listed.url || this.urlFor(),
+        rows: rows.map(clone),
+        meta: listed.meta == null ? null : clone(listed.meta),
+      };
+      this._snapshots.set(scope, snapshot);
+      noteWrites(this.client, [scopeWriteKey(this, scope)]);
+      return rows.map(clone);
+    }
     const list = [];
+    const keys = [];
     for (const row of rows) {
       const pk = this._pkOf(row);
       this._records.set(String(pk), clone(row));
-      if (!filters || matchFilters(row, filters)) list.push(clone(row));
+      keys.push(recordWriteKey(this, pk));
+      if (!query || matchFilters(row, query)) list.push(clone(row));
     }
+    noteWrites(this.client, keys);
     return list;
+  }
+
+  snapshot(scope) {
+    const snap = this._snapshots.get(String(scope));
+    return snap ? clone(snap) : null;
   }
 
   async read(pk) {
@@ -86,11 +111,13 @@ export class Dataset {
   _applyAdded(row, event) {
     const pk = this._pkOf(row);
     this._records.set(String(pk), clone(row));
+    noteWrites(this.client, [recordWriteKey(this, pk)]);
     this._emit('added', pk, clone(row), { ...event, type: 'added', previous: null });
   }
 
   _applyUpdated(pk, row, previous, event) {
     this._records.set(String(pk), clone(row));
+    noteWrites(this.client, [recordWriteKey(this, pk)]);
     this._emit('updated', pk, clone(row), {
       ...event,
       type: 'updated',
@@ -100,6 +127,7 @@ export class Dataset {
 
   _applyRemoved(pk, previous, event) {
     this._records.delete(String(pk));
+    noteWrites(this.client, [recordWriteKey(this, pk)]);
     this._emit('removed', pk, previous ? clone(previous) : null, {
       ...event,
       type: 'removed',
@@ -131,4 +159,41 @@ function clone(value) {
 function matchFilters(row, filters) {
   if (typeof filters === 'function') return filters(row);
   return Object.entries(filters).every(([key, value]) => row[key] === value);
+}
+
+function omitScope(filters) {
+  const query = { ...filters };
+  delete query.scope;
+  return query;
+}
+
+export function recordWriteKey(dataset, pk) {
+  return `record:${dataset.resource}#${pk}`;
+}
+
+export function scopeWriteKey(dataset, scope) {
+  return `scope:${dataset.resource}#${scope}`;
+}
+
+export function noteWrites(client, keys) {
+  if (!client || !keys?.length) return;
+  if (!client._writeGen) client._writeGen = new Map();
+  for (const key of keys) {
+    client._writeGen.set(key, (client._writeGen.get(key) || 0) + 1);
+  }
+}
+
+export function captureWrites(client, keys) {
+  const gen = client._writeGen || new Map();
+  const captured = new Map();
+  for (const key of keys) captured.set(key, gen.get(key) || 0);
+  return captured;
+}
+
+export function writesChanged(client, captured) {
+  const gen = client._writeGen || new Map();
+  for (const [key, value] of captured.entries()) {
+    if ((gen.get(key) || 0) !== value) return true;
+  }
+  return false;
 }

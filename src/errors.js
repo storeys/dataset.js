@@ -19,3 +19,12 @@ export class BatchError extends DatasetError {
     this.results = details.results ?? [];
   }
 }
+
+export class RefreshError extends DatasetError {
+  constructor(message, details = {}) {
+    super(message, details);
+    this.name = 'RefreshError';
+    this.saved = true;
+    this.retry = details.retry ?? null;
+  }
+}
